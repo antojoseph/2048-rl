@@ -1,0 +1,371 @@
+"""Main training loop for GRPO RL."""
+
+from __future__ import annotations
+
+import os
+
+# Disable tokenizer parallelism warnings
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+import argparse
+import asyncio
+import json
+import logging
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .actor import Actor
+from .buffer import DatasetBuffer, ReplayBuffer
+from .config import Config
+from .console import Console
+from .distributed import (
+    broadcast_object,
+    cleanup_distributed,
+    get_global_rank,
+    get_world_size,
+    is_main_process,
+    setup_distributed,
+    synchronize,
+)
+from .learner import GRPOLearner
+from .task_loader import load_tasks
+from .utils import (
+    aggregate_metrics_across_ranks,
+    ensure_dir,
+    preprocess_advantages,
+    set_seed,
+)
+from .vllm_adapter import VLLMAdapter
+
+if TYPE_CHECKING:
+    from .types import Task
+
+console = Console(logging.getLogger(__name__))
+
+
+class LocalJob:
+    """Local job tracker replacing hud.create_job()."""
+
+    def __init__(self, job_id: str | None = None, name: str = "", metadata: dict | None = None):
+        self.id = job_id or str(uuid.uuid4())
+        self.name = name
+        self.metadata = metadata or {}
+
+    def update_status_sync(self, status: str) -> None:
+        console.info(f"Job {self.id}: {status}")
+
+    def log_sync(self, metrics: dict) -> None:
+        pass
+
+
+async def train(config: Config, tasks: list[Task]) -> None:
+    """Main training loop."""
+    # Setup distributed environment
+    setup_distributed()
+
+    # Initialize components
+    set_seed(config.seed + get_global_rank())  # Different seed per rank
+    ensure_dir(config.out_dir)
+    if config.verbose:
+        logging.basicConfig(level=logging.INFO)
+        # Remove httpx logger
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    if is_main_process():
+        console.header("Starting GRPO Training")
+        console.section_title(
+            f"\n[1/3] Initializing components (world_size={get_world_size()})..."
+        )
+
+    num_gpus = get_world_size()
+
+    # Actor is responsible for running tasks and collecting episodes
+    actor = Actor(config) if is_main_process() else None
+
+    # Learner is responsible for updating the policy
+    learner = GRPOLearner(config)
+
+    # Dataset buffer is responsible for storing tasks
+    dataset_buffer = DatasetBuffer(tasks, config)
+    if is_main_process():
+        console.key_value_table(dataset_buffer.info)
+
+    if dataset_buffer.groups_per_batch % num_gpus != 0:
+        console.warning(
+            f"Groups per batch {dataset_buffer.groups_per_batch} is not divisible by number of GPUs {num_gpus}"  # noqa: E501
+        )
+        exit(1)
+
+    # Replay buffer is responsible for storing episodes for training
+    trace_buffer = ReplayBuffer(config)
+
+    # VLLM adapter is responsible for loading and unloading adapters (only on main process)
+    vllm = (
+        VLLMAdapter(config.actor.vllm_base_url, config.actor.vllm_api_key)
+        if is_main_process()
+        else None
+    )
+
+    # Training state
+    step = 0
+    last_metrics = None  # Store last successful metrics for error recovery
+
+    if is_main_process():
+        console.section_title("\n[2/3] Running training loop...")
+
+    # Create job on main process and distribute ID across GPUs
+    if is_main_process():
+        console.info(f"Creating job with config.job_id: {config.job_id}")
+        job_obj = LocalJob(
+            job_id=config.job_id, name=config.job_name, metadata={"config": config.to_dict()}
+        )
+        console.info(f"Created job with job_obj.id: {job_obj.id}")
+        job_obj.update_status_sync("running")
+        job_id = job_obj.id
+    else:
+        job_obj = None
+        job_id = None
+
+    # Broadcast job ID to all ranks
+    job_id = broadcast_object(job_id, src=0)
+
+    try:
+        while len(dataset_buffer) > 0:
+            if is_main_process():
+                console.section_title(f"Step {step + 1}/{dataset_buffer.training_steps}")
+                console.info(f"{len(dataset_buffer)} tasks remaining")
+            # Get batch of tasks (all ranks need same tasks)
+            tasks = dataset_buffer.get_tasks()
+
+            # Initialize variables on all ranks
+            global_reward_stats = None
+            global_advantage_stats = None
+
+            # Only rank 0 runs tasks and collects traces
+            if is_main_process() and actor is not None:
+                import time
+
+                episode_start_time = time.time()
+                traces = await actor.run_tasks(tasks, job_id=job_id)
+                episode_time = time.time() - episode_start_time
+                console.info(f"Sampled {len(traces)} traces in {episode_time:.1f}s")
+                trace_buffer.add(traces)
+                global_reward_stats = [trace.reward for trace in traces]
+
+                # Get all traces from buffer for distribution
+                all_traces = trace_buffer.sample_traces()
+
+                assert len(traces) == len(all_traces)  # noqa: S101
+
+                # Preprocess traces to training samples
+                preprocessed_traces = preprocess_advantages(all_traces, config)
+
+                # Store these for later use in metrics
+                global_advantage_stats = [sample.advantage for sample in preprocessed_traces]
+
+                # Distribute preprocessed samples in groups across ranks
+                gpu_batch_size = len(preprocessed_traces) // num_gpus
+                rank_samples = [
+                    preprocessed_traces[i : i + gpu_batch_size]
+                    for i in range(0, len(preprocessed_traces), gpu_batch_size)
+                ]
+
+                # Log distribution info
+                console.info(
+                    f"Distributing {len(preprocessed_traces)} samples as {gpu_batch_size} sized batches across {num_gpus} GPUs"  # noqa: E501
+                )
+                for rank in range(num_gpus):
+                    n_samples = len(rank_samples[rank])
+                    console.info(f"  Rank {rank}: {n_samples} samples")
+
+                console.section_title(f"Training on {len(all_traces)} traces")
+                episode_time_value = episode_time
+            else:
+                rank_samples = None
+                episode_time_value = None
+
+            # Broadcast each rank's samples and episode time
+            rank_samples = broadcast_object(rank_samples, src=0)
+            episode_time_value = broadcast_object(episode_time_value, src=0)
+            my_samples = rank_samples[get_global_rank()] if rank_samples else []
+
+            # Process only assigned samples
+            last_metrics = learner.update(my_samples)
+
+            # Add episode time (same for all ranks since episodes run on rank 0)
+            if episode_time_value is not None:
+                last_metrics.update(
+                    {
+                        "episode_time": episode_time_value,
+                    }
+                )
+
+            # Aggregate metrics across all GPUs for proper statistics
+            aggregate_metrics_across_ranks(last_metrics)
+
+            if is_main_process() and job_obj is not None:
+                # Use the global statistics we collected before distribution
+                if global_reward_stats is not None and global_advantage_stats is not None:
+                    last_metrics.update(
+                        {
+                            "advantage": global_advantage_stats,
+                            "reward": global_reward_stats,
+                        }
+                    )
+                else:
+                    # Fallback: use only this rank's data
+                    console.warning("Global statistics not available, using partial data")
+                    last_metrics.update(
+                        {
+                            "advantage": [sample.advantage for sample in my_samples]
+                            if my_samples
+                            else [],
+                            "reward": [sample.reward for sample in my_samples]
+                            if my_samples
+                            else [],
+                        }
+                    )
+
+                job_obj.log_sync(last_metrics.to_dict())
+
+                if step % config.stats_interval == 0:
+                    console.key_value_table(last_metrics.to_dict())
+
+            # Increment step counter on all processes
+            step += 1
+
+            # Save checkpoint and update vLLM (only on main process)
+            if step % config.training.save_every_batches == 0:
+                if is_main_process() and vllm is not None and actor is not None:
+                    console.section_title("Saving checkpoint and updating vLLM")
+                    # get date and time
+                    now = datetime.now()
+                    checkpoint_id = now.strftime("%Y%m%d_%H%M%S") + f"-{get_global_rank()}"
+                    checkpoint_path = (
+                        Path(config.out_dir) / f"{config.adapter_prefix}-{checkpoint_id}"
+                    )
+                    learner.save(str(checkpoint_path))
+
+                    # Wait for 6 seconds to ensure the checkpoint is saved
+                    await asyncio.sleep(6)
+
+                    adapter_name = f"{config.adapter_prefix}-{checkpoint_id}"
+                    if vllm.load_adapter(adapter_name, str(checkpoint_path)):
+                        actor.update_adapter(adapter_name)
+                        console.info(f"Checkpoint saved and loaded: {adapter_name}")
+                    else:
+                        console.warning(f"Failed to hot-load adapter {adapter_name}")
+
+                # Ensure all processes wait for checkpoint operations to complete
+                synchronize()
+
+        if is_main_process():
+            console.section_title("\n[3/3] Training completed!")
+            if job_obj:
+                job_obj.update_status_sync("completed")
+    except Exception as e:
+        # Log error and any available metrics before failing
+        console.error(f"Training failed on rank {get_global_rank()}: {e}")
+
+        if is_main_process():
+            # Log final metrics if we have any
+            if last_metrics and job_obj:
+                try:
+                    job_obj.log_sync(last_metrics.to_dict())
+                except Exception:
+                    console.warning("Failed to log final metrics")
+
+            if job_obj:
+                job_obj.update_status_sync("failed")
+
+        # Don't re-raise immediately to allow cleanup
+        raise
+
+    finally:
+        # Try to sync one last time, but don't fail if it doesn't work
+        try:
+            synchronize()
+        except Exception:
+            console.warning("Failed to synchronize during cleanup")
+
+        # Clean up distributed environment
+        cleanup_distributed()
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description="GRPO RL Training")
+    parser.add_argument("--config", type=str, help="Path to config JSON file")
+    parser.add_argument("--test", action="store_true", help="Run in test mode")
+    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose mode")
+    # Task input arguments
+    parser.add_argument(
+        "--tasks", type=str, help="Path to tasks JSONL file or HuggingFace dataset name"
+    )
+    parser.add_argument("--tasks-json", type=json.loads, help="Tasks as JSON list string")
+
+    args = parser.parse_args()
+
+    # Load config
+    if args.config:
+        with open(args.config) as f:  # noqa: ASYNC230
+            config_dict = json.load(f)
+        config = Config.from_dict(config_dict)
+    else:
+        config = Config()
+
+    # Apply test mode settings
+    if args.test:
+        console.info("[TEST MODE] Using minimal configuration")
+        eps = 6
+        config.training.batch_size = eps
+        config.actor.max_parallel_episodes = 12
+        config.training.group_size = eps
+        config.training.mini_batch_size = 3
+        config.training.training_steps = 4
+        config.actor.max_steps_per_episode = 4
+
+    # Calculate the memory usage
+    INITIAL_MEMORY = 8.0
+    SCALING_FACTOR = 4 / (28 * 28 * 256 * 1024)
+    token_estimate = (
+        config.training.mini_batch_size
+        * config.actor.max_steps_per_episode
+        * config.actor.max_new_tokens
+    )
+    console.info(f"Estimated tokens per forward pass: {token_estimate}")
+    image_estimate = config.model.max_pixels
+    total_memory = INITIAL_MEMORY + SCALING_FACTOR * token_estimate * image_estimate
+    console.info(f"Estimated memory peak: {total_memory:.2f} GB")
+    if total_memory > 75.0:
+        console.warning(
+            "Potential memory usage is too high, decrease either training steps or mini batch size"
+        )
+        exit(1)
+
+    # Load tasks
+    if args.tasks_json:
+        # Tasks provided as JSON list via command line
+        tasks = load_tasks(args.tasks_json)
+    elif args.tasks:
+        # Tasks provided as file path or HuggingFace dataset
+        tasks = load_tasks(args.tasks)
+    else:
+        # Default to browser_2048_tasks.jsonl if it exists
+        default_tasks_path = "browser_2048_tasks.jsonl"
+        if Path(default_tasks_path).exists():
+            console.info(f"No tasks specified, using default: {default_tasks_path}")
+            tasks = load_tasks(default_tasks_path)
+        else:
+            raise ValueError(
+                "No tasks specified. Use --tasks, --tasks-json, or specify tasks_file in config"
+            )
+
+    # Run training
+    await train(config, tasks)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

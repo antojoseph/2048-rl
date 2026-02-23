@@ -1,0 +1,29 @@
+[project]
+name = "rl-2048"
+version = "0.1.0"
+description = "GRPO reinforcement learning for training vision-language models to play 2048"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.0",
+    "rich>=13.0",
+    "httpx>=0.25",
+    "openai>=1.0",
+    "mcp>=1.0",
+    "torch>=2.0",
+    "transformers>=4.40",
+    "peft>=0.10",
+    "Pillow>=10.0",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+liger = ["liger-kernel"]
+bnb = ["bitsandbytes"]
+hf = ["datasets"]
+vllm = ["vllm>=0.5"]
+cli = ["typer>=0.9", "blessed>=1.20"]
+all = ["rl-2048[liger,bnb,hf,vllm,cli]"]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
